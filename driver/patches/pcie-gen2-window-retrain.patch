@@ -1,0 +1,225 @@
+--- a/kernel-open/nvidia/nv.c
++++ b/kernel-open/nvidia/nv.c
+@@ -67,6 +67,8 @@
+ #include <linux/cdev.h>
+ #include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/kthread.h>
++#include <linux/ktime.h>
+ #include <linux/pci.h>
+ #include <uapi/linux/pci_regs.h>
+ 
+@@ -1448,6 +1450,181 @@
+ #endif
+ }
+ 
++/*
++ * CMP 170HX Gen2 window watcher.
++ *
++ * During GSP bootstrap the RM side of the unlock makes the GPU advertise
++ * 5 GT/s, and on some systems the advertisement is withdrawn again before
++ * rm_init_adapter() returns. A retrain issued after that lands on Gen1. This
++ * thread runs only while rm_init_adapter() runs. It polls the GPU's Link
++ * Capabilities and retrains from the upstream port while Gen2 is advertised.
++ *
++ * It uses the kernel's own config accessors, so it also works when lockdown
++ * (Secure Boot) refuses setpci, and when nvidia.ko loads from the initramfs.
++ *
++ * Disable with the module parameter nvidia.cmp_gen2_window=0.
++ */
++static int cmp_gen2_window = 1;
++module_param(cmp_gen2_window, int, 0444);
++MODULE_PARM_DESC(cmp_gen2_window,
++    "CMP 170HX: retrain PCIe to Gen2 while the GPU advertises it (1=on, 0=off)");
++
++#define CMP_GEN2_RETRAIN_INTERVAL_MS 50
++#define CMP_GEN2_MAX_RETRAINS        40
++
++typedef struct
++{
++    nv_state_t         *nv;
++    struct pci_dev     *gpu;
++    struct pci_dev     *upstream;
++    struct task_struct *task;
++} nv_cmp_gen2_watch_t;
++
++static NvBool
++nv_cmp170hx_link_is_gen2(struct pci_dev *gpu, u16 *link_status)
++{
++    u16 status = 0;
++
++    /* All ones means the device is not answering; that is not a fast link. */
++    if (pcie_capability_read_word(gpu, PCI_EXP_LNKSTA, &status) ||
++        (status == 0xffff))
++    {
++        *link_status = status;
++        return NV_FALSE;
++    }
++
++    *link_status = status;
++    return (status & PCI_EXP_LNKSTA_CLS) >= PCI_EXP_LNKSTA_CLS_5_0GB;
++}
++
++static int
++nv_cmp170hx_gen2_watch_thread(void *arg)
++{
++    nv_cmp_gen2_watch_t *w = arg;
++    nv_state_t *nv = w->nv;
++    ktime_t start = ktime_get();
++    s64 next_retrain = 0, first_open = -1, last_open = -1;
++    int retrains = 0;
++    NvBool trained = NV_FALSE, was_open = NV_FALSE;
++    u16 link_status = 0;
++
++    while (!kthread_should_stop())
++    {
++        s64 now = ktime_ms_delta(ktime_get(), start);
++        u32 cap = 0;
++        NvBool open;
++
++        if (pcie_capability_read_dword(w->gpu, PCI_EXP_LNKCAP, &cap) ||
++            (cap == 0xffffffffU))
++        {
++            cap = 0;
++        }
++        open = (cap & PCI_EXP_LNKCAP_SLS) >= PCI_EXP_LNKCAP_SLS_5_0GB;
++
++        if (open != was_open)
++        {
++            NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                          "CMP Gen2: t+%lldms GPU %s Gen2 (LnkCap=0x%08x)\n",
++                          now, open ? "advertises" : "no longer advertises", cap);
++            was_open = open;
++        }
++
++        if (open)
++        {
++            if (first_open < 0)
++                first_open = now;
++            last_open = now;
++        }
++
++        if (!trained && nv_cmp170hx_link_is_gen2(w->gpu, &link_status))
++        {
++            trained = NV_TRUE;
++            NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                          "CMP Gen2: t+%lldms link trained to Gen2 after %d retrain(s) (LnkSta=0x%04x)\n",
++                          now, retrains, link_status);
++        }
++
++        if (open && !trained && (now >= next_retrain) &&
++            (retrains < CMP_GEN2_MAX_RETRAINS))
++        {
++            /*
++             * Both ends need a 5 GT/s target first: a retrain whose target is
++             * the current speed does nothing.
++             */
++            pcie_capability_clear_and_set_word(w->gpu, PCI_EXP_LNKCTL2,
++                                               PCI_EXP_LNKCTL2_TLS,
++                                               PCI_EXP_LNKCTL2_TLS_5_0GT);
++            pcie_capability_clear_and_set_word(w->upstream, PCI_EXP_LNKCTL2,
++                                               PCI_EXP_LNKCTL2_TLS,
++                                               PCI_EXP_LNKCTL2_TLS_5_0GT);
++            pcie_capability_set_word(w->upstream, PCI_EXP_LNKCTL,
++                                     PCI_EXP_LNKCTL_RL);
++            retrains++;
++            next_retrain = now + CMP_GEN2_RETRAIN_INTERVAL_MS;
++        }
++
++        usleep_range(1000, 1500);
++    }
++
++    if (!trained)
++    {
++        u16 gpu_ctl2 = 0, up_ctl2 = 0, up_status = 0;
++
++        (void)nv_cmp170hx_link_is_gen2(w->gpu, &link_status);
++        pcie_capability_read_word(w->gpu, PCI_EXP_LNKCTL2, &gpu_ctl2);
++        pcie_capability_read_word(w->upstream, PCI_EXP_LNKCTL2, &up_ctl2);
++        pcie_capability_read_word(w->upstream, PCI_EXP_LNKSTA, &up_status);
++        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                      "CMP Gen2: not trained during init: %d retrain(s), Gen2 advertised t+%lld..%lldms, "
++                      "LnkSta=0x%04x upstream LnkSta=0x%04x LnkCtl2=0x%04x/0x%04x\n",
++                      retrains, first_open, last_open,
++                      link_status, up_status, gpu_ctl2, up_ctl2);
++    }
++
++    return 0;
++}
++
++static void
++nv_cmp170hx_gen2_watch_start(nv_state_t *nv, nv_cmp_gen2_watch_t *w)
++{
++    nv_linux_state_t *nvl = NV_GET_NVL_FROM_NV_STATE(nv);
++    struct task_struct *task;
++    u16 link_status;
++
++    memset(w, 0, sizeof(*w));
++
++    if (!cmp_gen2_window || (nvl->pci_dev == NULL) ||
++        ((nvl->pci_dev->device != 0x20c2) && (nvl->pci_dev->device != 0x2082)))
++        return;
++
++    w->nv = nv;
++    w->gpu = nvl->pci_dev;
++    w->upstream = pci_upstream_bridge(w->gpu);
++    if ((w->upstream == NULL) || nv_cmp170hx_link_is_gen2(w->gpu, &link_status))
++        return;
++
++    task = kthread_run(nv_cmp170hx_gen2_watch_thread, w, "nv-cmp-gen2");
++    if (IS_ERR(task))
++    {
++        NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
++                      "CMP Gen2: cannot start window watcher (%ld)\n",
++                      PTR_ERR(task));
++        return;
++    }
++    w->task = task;
++}
++
++/* Waits for the thread to exit, so it never outlives the caller's stack. */
++static void
++nv_cmp170hx_gen2_watch_stop(nv_cmp_gen2_watch_t *w)
++{
++    if (w->task != NULL)
++    {
++        kthread_stop(w->task);
++        w->task = NULL;
++    }
++}
++
+ static void
+ nv_cmp170hx_retrain_gen2(nv_state_t *nv)
+ {
+@@ -1463,6 +1640,9 @@
+         ((gpu->device != 0x20c2) && (gpu->device != 0x2082)))
+         return;
+ 
++    if (nv_cmp170hx_link_is_gen2(gpu, &link_status))
++        return;
++
+     upstream = pci_upstream_bridge(gpu);
+     if (upstream == NULL)
+     {
+@@ -1612,6 +1792,8 @@
+     NvBool kthread_init = NV_FALSE;
+     NvBool remove_numa_memory_kthread_init = NV_FALSE;
+     NvBool power_ref = NV_FALSE;
++    NvBool adapter_ok;
++    nv_cmp_gen2_watch_t gen2_watch;
+ 
+     rc = nv_get_rsync_info();
+     if (rc != 0)
+@@ -1749,7 +1931,11 @@
+         }
+     }
+ 
+-    if (!rm_init_adapter(sp, nv))
++    nv_cmp170hx_gen2_watch_start(nv, &gen2_watch);
++    adapter_ok = rm_init_adapter(sp, nv);
++    nv_cmp170hx_gen2_watch_stop(&gen2_watch);
++
++    if (!adapter_ok)
+     {
+         NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
+                       "rm_init_adapter failed, device minor number %d\n",

@@ -54,6 +54,7 @@ PATCH_ORDER=(
     persistent-sw-state.patch
     pcie-gen2.patch
     pcie-gen2-probe-retrain.patch
+    pcie-gen2-window-retrain.patch
     name-string.patch
     bar1-resize-unlock.patch
     cmp-sku-mask.patch
