@@ -14,6 +14,10 @@ On the test PC, two CMP 170HX cards that always came up at Gen1 x4 now come up a
 > [CMP 170HX Fuse Check](https://github.com/dconsorte/cmp170hx-fuse-check) first. It shows how much memory
 > and how many compute cores your card really has, and it changes nothing on the card.
 
+> ⚠️ **Read [`DISCLAIMER.md`](DISCLAIMER.md) first.** Using this repo means you accept it. This is an
+> unofficial driver modification. It can crash your PC, stop it from booting, corrupt data or damage hardware,
+> and you run it entirely at your own risk.
+
 ## Do you have this problem?
 
 After installing cmpunlocker and doing a cold boot, check:
@@ -61,8 +65,7 @@ CMP Gen2: t+2855ms link trained to Gen2 after 2 retrain(s) (LnkSta=0x1042)
 
 ## Test results so far
 
-**These tests ran for only a few minutes, on one PC, with two 8 GB cards. Long-term stability is not proven
-yet.** Please report your own results, good or bad, in the Issues tab.
+**Long-term stability is not proven yet.** Please report your own results, good or bad, in the Issues tab.
 
 | | Before | After |
 |---|---|---|
@@ -83,9 +86,11 @@ yet.** Please report your own results, good or bad, in the Issues tab.
 ## Install
 
 You need everything upstream needs: Linux x86-64, a supported `nvidia-open` driver already installed, matching
-kernel headers, Python 3 with PyYAML, and root. The installer also requires **Secure Boot to be off**, because
-it does not sign the modules. On the test PC, Secure Boot stayed on because the module was signed by hand with
-an enrolled MOK key.
+kernel headers, Python 3 with PyYAML, and root.
+
+**Secure Boot:** the Gen2 patch works with Secure Boot on, and that is how it runs on the test PC. The limit is
+the installer: it builds unsigned modules, which Secure Boot won't load, so it stops if Secure Boot is on. Turn
+Secure Boot off to install. To turn it back on afterwards, [sign the modules](#run-with-secure-boot-on) first.
 
 Before you start, stop everything using your NVIDIA GPUs, and make sure you can get into the PC without the
 NVIDIA driver (SSH or recovery mode).
@@ -94,6 +99,12 @@ NVIDIA driver (SSH or recovery mode).
 git clone https://github.com/dconsorte/cmpunlocker-gen2
 cd cmpunlocker-gen2
 sudo ./install.sh
+```
+
+The installer asks you to type `I ACCEPT` once. For unattended use, run
+`sudo ACCEPT_RISK=1 ./install.sh`. When it finishes, shut down fully:
+
+```bash
 sudo shutdown -h now
 ```
 
@@ -105,6 +116,26 @@ Power the PC back on, then check the result. This changes nothing:
 
 If you already run upstream cmpunlocker, the steps are the same. The installer replaces its modules. Run it
 again after every kernel or NVIDIA driver update.
+
+## Run with Secure Boot on
+
+You need a Machine Owner Key (MOK) that is already enrolled on your PC. `mokutil --list-enrolled` shows the
+enrolled keys. After running the installer with Secure Boot off, sign the modules with that key and rebuild the
+boot image. These are the usual paths on Ubuntu, so change them if yours differ:
+
+```bash
+KEY=/var/lib/shim-signed/mok/MOK.priv
+CERT=/var/lib/shim-signed/mok/MOK.der
+for m in /lib/modules/$(uname -r)/updates/cmpunlocker/*.ko; do
+    sudo /lib/modules/$(uname -r)/build/scripts/sign-file sha256 "$KEY" "$CERT" "$m"
+done
+sudo update-initramfs -u -k "$(uname -r)"
+modinfo -F signer nvidia
+```
+
+The last command should print your key's name. If it does, turn Secure Boot back on in the BIOS. Sign again
+each time you run the installer. The test PC uses modules signed this way, but these steps have not been run
+straight after this fork's installer. The optional VM passthrough module is separate and isn't covered here.
 
 ## Roll back
 
@@ -155,5 +186,6 @@ Please report problems with this fork here, not to upstream.
 
 ## License and disclaimer
 
-[GPL-2.0](LICENSE), the same as upstream. This is an unofficial driver modification with no warranty. Use it at
-your own risk. Not affiliated with NVIDIA.
+[GPL-2.0](LICENSE), the same as upstream. This is an unofficial driver modification, provided "AS IS" with no
+warranty and no liability for damaged hardware, lost data or anything else. By using it you accept
+[`DISCLAIMER.md`](DISCLAIMER.md). Not affiliated with NVIDIA.

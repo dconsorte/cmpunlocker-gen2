@@ -54,6 +54,26 @@ EOF
     esac
 done
 
+cat <<'EOF'
+=====================================================================
+ Unofficial, modified NVIDIA driver for the CMP 170HX.
+ USE AT YOUR OWN RISK. No warranty. The author is NOT responsible for
+ any damage, bricked cards, boot failure, data loss, or inaccurate
+ information. Full terms: DISCLAIMER.md
+=====================================================================
+EOF
+if [[ "${ACCEPT_RISK:-0}" != 1 ]]; then
+    if [[ ! -t 0 ]]; then
+        echo "Non-interactive: set ACCEPT_RISK=1 to confirm you accept DISCLAIMER.md" >&2
+        exit 1
+    fi
+    read -r -p "Type 'I ACCEPT' to continue: " ans || ans=""
+    if [[ "${ans}" != "I ACCEPT" ]]; then
+        echo "Not accepted; nothing was changed." >&2
+        exit 1
+    fi
+fi
+
 exec > >(tee -a "${LOG_FILE}") 2>&1
 
 source "${SCRIPT_DIR}/common/lib.sh"
