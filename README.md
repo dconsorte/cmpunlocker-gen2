@@ -14,6 +14,9 @@ On the test PC, two CMP 170HX cards that always came up at Gen1 x4 now come up a
 > [CMP 170HX Fuse Check](https://github.com/dconsorte/cmp170hx-fuse-check) first. It shows how much memory
 > and how many compute cores your card really has, and it changes nothing on the card.
 
+> **Want to test the memory before you buy?** The [CMP 170HX Tester](https://github.com/dconsorte/cmp170hx-tester)
+> is a bootable USB drive that checks the unlocked memory in about 4 minutes and scores the card.
+
 > ⚠️ **Read [`DISCLAIMER.md`](DISCLAIMER.md) first.** Using this repo means you accept it. This is an
 > unofficial driver modification. It can crash your PC, stop it from booting, corrupt data or damage hardware,
 > and you run it entirely at your own risk.
